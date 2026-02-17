@@ -1,0 +1,627 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MOVYA Attendance Intelligence</title>
+<style>
+  :root {
+    --primary: #1a73e8; --primary-dark: #1557b0; --bg: #f8f9fb;
+    --sidebar-bg: #ffffff; --border: #e0e4ea; --text: #1e293b;
+    --text-muted: #64748b; --success: #16a34a; --warning: #d97706;
+    --error: #dc2626; --chat-user: #eff6ff; --chat-ai: #ffffff;
+    --radius: 12px; --shadow: 0 1px 4px rgba(0,0,0,.08);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+         background: var(--bg); color: var(--text); display: flex; height: 100vh; overflow: hidden; }
+
+  /* Sidebar */
+  .sidebar {
+    width: 280px; background: var(--sidebar-bg); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; padding: 0; flex-shrink: 0; overflow-y: auto;
+  }
+  .sidebar-header {
+    padding: 20px 18px 16px; border-bottom: 1px solid var(--border);
+    background: linear-gradient(135deg, var(--primary) 0%, #4f8fef 100%);
+  }
+  .sidebar-header h1 { font-size: 1.1rem; font-weight: 700; color: #fff; line-height: 1.3; }
+  .sidebar-header p  { font-size: .75rem; color: rgba(255,255,255,.8); margin-top: 3px; }
+  .sidebar-section   { padding: 14px 16px; border-bottom: 1px solid var(--border); }
+  .sidebar-section h3{ font-size: .72rem; font-weight: 600; color: var(--text-muted);
+                        text-transform: uppercase; letter-spacing: .06em; margin-bottom: 10px; }
+  .status-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
+  .status-dot.ok   { background: var(--success); }
+  .status-dot.warn { background: var(--warning); }
+  .status-dot.err  { background: var(--error); }
+  .status-row { display: flex; align-items: center; font-size: .82rem; margin-bottom: 5px; color: var(--text); }
+
+  .nav-btn {
+    width: 100%; background: none; border: none; text-align: left;
+    padding: 9px 12px; border-radius: 8px; cursor: pointer; font-size: .85rem;
+    color: var(--text-muted); transition: all .15s; display: flex; align-items: center; gap: 8px;
+  }
+  .nav-btn:hover, .nav-btn.active { background: #eff6ff; color: var(--primary); }
+  .nav-btn .icon { font-size: 1rem; width: 22px; }
+
+  .sidebar-stats { padding: 14px 16px; }
+  .stat-item { display: flex; justify-content: space-between; font-size: .8rem;
+               padding: 5px 0; border-bottom: 1px solid var(--border); }
+  .stat-item:last-child { border: none; }
+  .stat-label { color: var(--text-muted); }
+  .stat-val   { font-weight: 600; color: var(--text); }
+
+  .toggle-row { display: flex; align-items: center; justify-content: space-between;
+                margin-bottom: 10px; font-size: .83rem; }
+  .toggle-row label { color: var(--text); cursor: pointer; }
+  .toggle { position: relative; display: inline-block; width: 36px; height: 20px; }
+  .toggle input { opacity: 0; width: 0; height: 0; }
+  .slider-tog { position: absolute; inset: 0; background: #cbd5e1; border-radius: 20px;
+                cursor: pointer; transition: .2s; }
+  .slider-tog:before { content:""; position: absolute; width: 14px; height: 14px;
+                        left: 3px; bottom: 3px; background: #fff; border-radius: 50%; transition: .2s; }
+  input:checked + .slider-tog { background: var(--primary); }
+  input:checked + .slider-tog:before { transform: translateX(16px); }
+
+  /* Main area */
+  .main { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
+
+  /* Tabs */
+  .tab-bar { display: flex; background: var(--sidebar-bg); border-bottom: 1px solid var(--border);
+             padding: 0 20px; flex-shrink: 0; }
+  .tab { padding: 12px 20px; cursor: pointer; font-size: .88rem; font-weight: 500;
+         color: var(--text-muted); border-bottom: 2px solid transparent;
+         transition: all .15s; white-space: nowrap; }
+  .tab:hover { color: var(--primary); }
+  .tab.active { color: var(--primary); border-bottom-color: var(--primary); }
+
+  /* Chat view */
+  #view-chat { display: flex; flex-direction: column; flex: 1; overflow: hidden; }
+
+  .quick-btns { padding: 12px 20px; background: var(--sidebar-bg); border-bottom: 1px solid var(--border);
+                display: flex; gap: 8px; flex-wrap: wrap; flex-shrink: 0; }
+  .quick-btn {
+    padding: 6px 14px; border-radius: 20px; border: 1px solid var(--border);
+    background: #fff; font-size: .8rem; cursor: pointer; color: var(--text-muted);
+    transition: all .15s; white-space: nowrap;
+  }
+  .quick-btn:hover { background: var(--primary); color: #fff; border-color: var(--primary); }
+
+  .chat-messages { flex: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 16px; }
+
+  .msg { display: flex; gap: 10px; max-width: 90%; animation: fadeIn .2s; }
+  .msg.user { align-self: flex-end; flex-direction: row-reverse; }
+  .msg.ai   { align-self: flex-start; }
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; } }
+
+  .msg-avatar {
+    width: 34px; height: 34px; border-radius: 50%; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: center; font-size: 1rem;
+  }
+  .msg.user .msg-avatar { background: var(--primary); color: #fff; }
+  .msg.ai   .msg-avatar { background: #e2e8f0; }
+
+  .msg-bubble {
+    padding: 10px 15px; border-radius: var(--radius); line-height: 1.55; font-size: .88rem;
+    box-shadow: var(--shadow); max-width: 100%; word-break: break-word;
+  }
+  .msg.user .msg-bubble { background: var(--primary); color: #fff; border-bottom-right-radius: 4px; }
+  .msg.ai   .msg-bubble { background: #fff; border-bottom-left-radius: 4px; }
+
+  .msg-meta { font-size: .72rem; color: var(--text-muted); margin-top: 4px; }
+
+  .ctx-toggle { font-size: .75rem; color: var(--primary); cursor: pointer; margin-top: 6px; }
+  .ctx-panel   { background: #f8f9fb; border-radius: 8px; padding: 10px; margin-top: 6px;
+                 font-size: .76rem; color: var(--text-muted); line-height: 1.5; display: none; }
+  .ctx-panel.open { display: block; }
+  .memory-badge {
+    display: inline-flex; align-items: center; gap: 4px; font-size: .74rem;
+    background: #eff6ff; color: var(--primary); border-radius: 12px;
+    padding: 2px 9px; margin-top: 6px; border: 1px solid #bfdbfe;
+  }
+
+  .typing { display: flex; align-items: center; gap: 6px; padding: 10px 15px;
+             background: #fff; border-radius: var(--radius); box-shadow: var(--shadow); }
+  .typing-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--primary);
+                animation: pulse 1.2s ease-in-out infinite; }
+  .typing-dot:nth-child(2) { animation-delay: .2s; }
+  .typing-dot:nth-child(3) { animation-delay: .4s; }
+  @keyframes pulse { 0%,80%,100% { transform: scale(.6); opacity:.4; } 40% { transform: scale(1); opacity:1; } }
+
+  /* Chat input */
+  .chat-input-row {
+    padding: 14px 20px; background: var(--sidebar-bg); border-top: 1px solid var(--border);
+    display: flex; gap: 10px; align-items: flex-end; flex-shrink: 0;
+  }
+  #chat-input {
+    flex: 1; border: 1.5px solid var(--border); border-radius: 24px; padding: 10px 18px;
+    font-size: .9rem; resize: none; max-height: 120px; outline: none;
+    font-family: inherit; line-height: 1.4; transition: border-color .15s;
+  }
+  #chat-input:focus { border-color: var(--primary); }
+  .send-btn {
+    width: 42px; height: 42px; border-radius: 50%; background: var(--primary); border: none;
+    color: #fff; font-size: 1.1rem; cursor: pointer; display: flex; align-items: center;
+    justify-content: center; transition: background .15s; flex-shrink: 0;
+  }
+  .send-btn:hover { background: var(--primary-dark); }
+  .send-btn:disabled { background: #94a3b8; cursor: not-allowed; }
+
+  /* Analytics view */
+  #view-analytics { display: none; flex: 1; overflow-y: auto; padding: 24px; }
+  .analytics-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+                    gap: 14px; margin-bottom: 24px; }
+  .metric-card {
+    background: #fff; border-radius: var(--radius); padding: 18px;
+    box-shadow: var(--shadow); border-left: 4px solid var(--primary);
+  }
+  .metric-label { font-size: .75rem; color: var(--text-muted); text-transform: uppercase;
+                  letter-spacing: .05em; margin-bottom: 6px; }
+  .metric-val   { font-size: 1.8rem; font-weight: 700; color: var(--text); }
+
+  .chart-container { background: #fff; border-radius: var(--radius); padding: 20px;
+                      box-shadow: var(--shadow); margin-bottom: 20px; }
+  .chart-title { font-size: .95rem; font-weight: 600; margin-bottom: 16px; color: var(--text); }
+
+  .bar-chart { display: flex; flex-direction: column; gap: 8px; }
+  .bar-row   { display: flex; align-items: center; gap: 10px; }
+  .bar-label { width: 150px; font-size: .8rem; color: var(--text-muted); text-align: right;
+               white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex-shrink: 0; }
+  .bar-wrap  { flex: 1; background: #f1f5f9; border-radius: 6px; height: 22px; position: relative; }
+  .bar-fill  { height: 100%; border-radius: 6px; background: linear-gradient(90deg, var(--primary), #4f8fef);
+               transition: width .6s ease; display: flex; align-items: center; padding-left: 8px; }
+  .bar-val   { font-size: .76rem; color: #fff; font-weight: 600; white-space: nowrap; }
+
+  .pie-grid  { display: flex; flex-wrap: wrap; gap: 10px; }
+  .pie-item  { display: flex; align-items: center; gap: 8px; }
+  .pie-dot   { width: 12px; height: 12px; border-radius: 3px; flex-shrink: 0; }
+  .pie-text  { font-size: .82rem; color: var(--text); }
+
+  /* System Info view */
+  #view-info { display: none; flex: 1; overflow-y: auto; padding: 24px; }
+  .info-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
+  .info-card { background: #fff; border-radius: var(--radius); padding: 18px; box-shadow: var(--shadow); }
+  .info-card h3 { font-size: .9rem; font-weight: 600; margin-bottom: 12px; color: var(--text); }
+  .info-row  { display: flex; justify-content: space-between; font-size: .82rem;
+               padding: 6px 0; border-bottom: 1px solid var(--border); }
+  .info-row:last-child { border: none; }
+  .info-key  { color: var(--text-muted); }
+  .info-val  { font-weight: 500; color: var(--text); text-align: right; max-width: 60%; word-break: break-all; }
+
+  .example-queries { background: #fff; border-radius: var(--radius); padding: 18px;
+                     box-shadow: var(--shadow); margin-top: 16px; }
+  .example-queries h3 { font-size: .9rem; font-weight: 600; margin-bottom: 12px; }
+  .example-q {
+    display: inline-block; margin: 4px; padding: 5px 12px; border-radius: 20px;
+    background: #eff6ff; color: var(--primary); font-size: .8rem; cursor: pointer;
+    border: 1px solid #bfdbfe; transition: all .15s;
+  }
+  .example-q:hover { background: var(--primary); color: #fff; }
+
+  /* Scrollbar */
+  ::-webkit-scrollbar { width: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 3px; }
+
+  /* Pre-formatted blocks inside AI answers */
+  .msg-bubble pre { background: #f1f5f9; border-radius: 6px; padding: 10px;
+                    font-size: .8rem; overflow-x: auto; margin-top: 8px; white-space: pre-wrap; }
+
+  /* Responsive */
+  @media (max-width: 640px) { .sidebar { width: 220px; } }
+</style>
+</head>
+<body>
+
+<!-- SIDEBAR -->
+<aside class="sidebar">
+  <div class="sidebar-header">
+    <h1>🤖 MOVYA</h1>
+    <p>Attendance Intelligence v2.0</p>
+  </div>
+
+  <div class="sidebar-section">
+    <h3>Status</h3>
+    <div class="status-row">
+      <span class="status-dot {% if engine_ready %}ok{% else %}err{% endif %}"></span>
+      RAG Engine {% if engine_ready %}Ready{% else %}Not Ready{% endif %}
+    </div>
+    <div class="status-row">
+      <span class="status-dot {% if ingestion_stats %}ok{% else %}warn{% endif %}"></span>
+      Index {% if ingestion_stats %}Available{% else %}Missing{% endif %}
+    </div>
+    {% if engine_error %}
+    <div style="font-size:.75rem;color:var(--error);margin-top:6px;">{{ engine_error }}</div>
+    {% endif %}
+  </div>
+
+  {% if ingestion_stats %}
+  <div class="sidebar-stats">
+    <h3 style="font-size:.72rem;font-weight:600;color:var(--text-muted);text-transform:uppercase;letter-spacing:.06em;margin-bottom:10px;">Index Stats</h3>
+    <div class="stat-item"><span class="stat-label">Total docs</span><span class="stat-val">{{ ingestion_stats.total_documents }}</span></div>
+    <div class="stat-item"><span class="stat-label">Users</span><span class="stat-val">{{ ingestion_stats.users }}</span></div>
+    <div class="stat-item"><span class="stat-label">Attendances</span><span class="stat-val">{{ ingestion_stats.attendances }}</span></div>
+    <div class="stat-item"><span class="stat-label">Leaves</span><span class="stat-val">{{ ingestion_stats.leaves }}</span></div>
+    <div class="stat-item"><span class="stat-label">Last run</span><span class="stat-val" style="font-size:.72rem;">{{ (ingestion_stats.ingestion_timestamp or 'N/A')[:10] }}</span></div>
+  </div>
+  {% endif %}
+
+  <div class="sidebar-section">
+    <h3>Settings</h3>
+    <div class="toggle-row">
+      <label for="tog-memory">Conversation Memory</label>
+      <label class="toggle"><input type="checkbox" id="tog-memory" {% if settings.use_memory %}checked{% endif %} onchange="saveSetting('use_memory', this.checked)"><span class="slider-tog"></span></label>
+    </div>
+    <div class="toggle-row">
+      <label for="tog-context">Show Context</label>
+      <label class="toggle"><input type="checkbox" id="tog-context" {% if settings.show_context %}checked{% endif %} onchange="saveSetting('show_context', this.checked)"><span class="slider-tog"></span></label>
+    </div>
+    <div style="margin-top:10px;font-size:.8rem;color:var(--text-muted);">
+      K retrieve: <input type="number" id="k-retrieve" value="{{ settings.k_retrieve }}" min="10" max="150" style="width:52px;padding:2px 4px;border:1px solid var(--border);border-radius:4px;font-size:.8rem;" onchange="saveSetting('k_retrieve', parseInt(this.value))">
+    </div>
+  </div>
+
+  <div class="sidebar-section">
+    <h3>Navigation</h3>
+    <button class="nav-btn active" id="nav-chat"      onclick="switchTab('chat')">    <span class="icon">💬</span> Chat Assistant</button>
+    <button class="nav-btn"       id="nav-analytics"  onclick="switchTab('analytics')"><span class="icon">📈</span> Analytics</button>
+    <button class="nav-btn"       id="nav-info"        onclick="switchTab('info')">      <span class="icon">ℹ️</span> System Info</button>
+  </div>
+
+  <div class="sidebar-section" style="margin-top:auto;">
+    <button class="nav-btn" onclick="clearMemory()" style="color:var(--warning);">
+      <span class="icon">🧠</span> Clear Memory
+    </button>
+    <button class="nav-btn" onclick="clearChat()" style="color:var(--error);">
+      <span class="icon">🗑️</span> Clear Chat
+    </button>
+  </div>
+</aside>
+
+<!-- MAIN -->
+<main class="main">
+
+  <!-- ── CHAT VIEW ── -->
+  <div id="view-chat">
+    <div class="quick-btns">
+      <button class="quick-btn" onclick="sendQuick(this)">📋 Today's Attendance</button>
+      <button class="quick-btn" onclick="sendQuick(this)">🏖️ Pending Leaves</button>
+      <button class="quick-btn" onclick="sendQuick(this)">👥 Active Employees</button>
+      <button class="quick-btn" onclick="sendQuick(this)">⏱️ Most Hours Worked</button>
+      <button class="quick-btn" onclick="sendQuick(this)">📊 Leave Statistics</button>
+    </div>
+
+    <div class="chat-messages" id="chat-messages">
+      <div class="msg ai">
+        <div class="msg-avatar">🤖</div>
+        <div>
+          <div class="msg-bubble">
+            👋 Hi! I'm MOVYA, your attendance intelligence assistant.<br><br>
+            Ask me anything about employee attendance, leaves, working hours, or user profiles. I remember context across turns — try asking about someone, then follow up with "what's his email?" or "show her leaves".
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="chat-input-row">
+      <textarea id="chat-input" rows="1" placeholder="Ask about attendance, leaves, users…" onkeydown="handleKey(event)" oninput="autoResize(this)"></textarea>
+      <button class="send-btn" id="send-btn" onclick="sendMessage()">➤</button>
+    </div>
+  </div>
+
+  <!-- ── ANALYTICS VIEW ── -->
+  <div id="view-analytics">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:20px;">
+      <h2 style="font-size:1.2rem;font-weight:700;">📈 Analytics Dashboard</h2>
+      <button onclick="loadAnalytics()" style="padding:8px 18px;background:var(--primary);color:#fff;border:none;border-radius:8px;cursor:pointer;font-size:.85rem;">↻ Refresh</button>
+    </div>
+    <div class="analytics-grid" id="analytics-metrics"></div>
+    <div id="analytics-charts"></div>
+  </div>
+
+  <!-- ── SYSTEM INFO VIEW ── -->
+  <div id="view-info">
+    <h2 style="font-size:1.2rem;font-weight:700;margin-bottom:20px;">ℹ️ System Information</h2>
+    <div class="info-grid">
+      <div class="info-card">
+        <h3>🔧 Engine</h3>
+        <div class="info-row"><span class="info-key">Status</span><span class="info-val">{% if engine_ready %}✅ Ready{% else %}❌ Not Ready{% endif %}</span></div>
+        {% if engine_stats %}
+        <div class="info-row"><span class="info-key">Total Docs</span><span class="info-val">{{ engine_stats.total_documents }}</span></div>
+        <div class="info-row"><span class="info-key">Index Size</span><span class="info-val">{{ engine_stats.index_size }}</span></div>
+        <div class="info-row"><span class="info-key">Vocab Size</span><span class="info-val">{{ engine_stats.embedding_dimension }}</span></div>
+        <div class="info-row"><span class="info-key">Reranking</span><span class="info-val">{% if engine_stats.reranking_enabled %}✅ On{% else %}Off{% endif %}</span></div>
+        {% endif %}
+      </div>
+      <div class="info-card">
+        <h3>📦 Ingestion</h3>
+        {% if ingestion_stats %}
+        <div class="info-row"><span class="info-key">Timestamp</span><span class="info-val">{{ (ingestion_stats.ingestion_timestamp or '')[:16] }}</span></div>
+        <div class="info-row"><span class="info-key">Duration</span><span class="info-val">{{ ingestion_stats.duration_seconds }}s</span></div>
+        <div class="info-row"><span class="info-key">Total Docs</span><span class="info-val">{{ ingestion_stats.total_documents }}</span></div>
+        <div class="info-row"><span class="info-key">Embedding</span><span class="info-val">{{ ingestion_stats.model }}</span></div>
+        <div class="info-row"><span class="info-key">Embedding Dim</span><span class="info-val">{{ ingestion_stats.embedding_dimension }}</span></div>
+        {% else %}
+        <div style="font-size:.82rem;color:var(--text-muted);">Run python ingest.py to populate.</div>
+        {% endif %}
+      </div>
+      <div class="info-card">
+        <h3>⚙️ Tech Stack</h3>
+        <div class="info-row"><span class="info-key">Retrieval</span><span class="info-val">TF-IDF + Cosine</span></div>
+        <div class="info-row"><span class="info-key">Reranking</span><span class="info-val">Keyword boost</span></div>
+        <div class="info-row"><span class="info-key">Generation</span><span class="info-val">Structured extractor</span></div>
+        <div class="info-row"><span class="info-key">Database</span><span class="info-val">MongoDB</span></div>
+        <div class="info-row"><span class="info-key">Web Framework</span><span class="info-val">Flask 3.x</span></div>
+      </div>
+    </div>
+
+    <div class="example-queries" style="margin-top:20px;">
+      <h3>💡 Example Queries</h3>
+      <p style="font-size:.8rem;color:var(--text-muted);margin-bottom:10px;">Click any query to try it</p>
+      <span class="example-q" onclick="tryExample(this)">Who is Yash Parmar?</span>
+      <span class="example-q" onclick="tryExample(this)">What's his email?</span>
+      <span class="example-q" onclick="tryExample(this)">Show Yash's attendance on 13/02/2026</span>
+      <span class="example-q" onclick="tryExample(this)">How many hours did he work?</span>
+      <span class="example-q" onclick="tryExample(this)">List all active employees</span>
+      <span class="example-q" onclick="tryExample(this)">Show all pending leave requests</span>
+      <span class="example-q" onclick="tryExample(this)">Who worked the most hours?</span>
+      <span class="example-q" onclick="tryExample(this)">Who has the most leaves?</span>
+      <span class="example-q" onclick="tryExample(this)">Average working hours</span>
+      <span class="example-q" onclick="tryExample(this)">Show today's attendance</span>
+    </div>
+
+    <div class="info-card" style="margin-top:20px;">
+      <h3>🛠️ Troubleshooting</h3>
+      <div style="font-size:.83rem;color:var(--text-muted);line-height:1.8;">
+        <b>Engine not ready?</b> Ensure <code>metadata.pkl</code> exists — run <code>python ingest.py</code>.<br>
+        <b>MongoDB errors?</b> Check <code>MONGO_URI</code> in <code>.env</code> and Atlas IP whitelist.<br>
+        <b>Ingest fails?</b> Verify <code>python-dotenv</code>, <code>pymongo[srv]</code>, and <code>sentence-transformers</code> are installed.<br>
+        <b>Slow queries?</b> Normal on first load — TF-IDF index builds once at startup.
+      </div>
+    </div>
+  </div>
+
+</main>
+
+<script>
+// ── State ──────────────────────────────────────────────────────────────────
+const QUICK_MAP = {
+  "📋 Today's Attendance":  "Show me today's attendance summary",
+  "🏖️ Pending Leaves":      "Show all pending leave requests",
+  "👥 Active Employees":    "List all active employees",
+  "⏱️ Most Hours Worked":   "Who worked the most hours?",
+  "📊 Leave Statistics":    "Who has the most leaves?",
+};
+let isSending = false;
+
+// ── Tab switching ──────────────────────────────────────────────────────────
+function switchTab(tab) {
+  ['chat','analytics','info'].forEach(t => {
+    document.getElementById('view-'+t).style.display  = t === tab ? (t==='chat'?'flex':'block') : 'none';
+    document.getElementById('nav-'+t).classList.toggle('active', t === tab);
+  });
+  if (tab === 'analytics') loadAnalytics();
+}
+
+// ── Send message ───────────────────────────────────────────────────────────
+function handleKey(e) {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(); }
+}
+
+function autoResize(el) {
+  el.style.height = 'auto';
+  el.style.height = Math.min(el.scrollHeight, 120) + 'px';
+}
+
+function sendQuick(btn) {
+  const q = QUICK_MAP[btn.textContent.trim()] || btn.textContent.trim();
+  document.getElementById('chat-input').value = q;
+  sendMessage();
+}
+
+function tryExample(el) {
+  switchTab('chat');
+  document.getElementById('chat-input').value = el.textContent;
+  sendMessage();
+}
+
+async function sendMessage() {
+  if (isSending) return;
+  const inp = document.getElementById('chat-input');
+  const msg = inp.value.trim();
+  if (!msg) return;
+
+  isSending = true;
+  inp.value = ''; inp.style.height = 'auto';
+  document.getElementById('send-btn').disabled = true;
+
+  appendMsg('user', msg);
+  const typingEl = appendTyping();
+
+  try {
+    const res  = await fetch('/api/query', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:msg})});
+    const data = await res.json();
+    typingEl.remove();
+
+    if (data.error) {
+      appendMsg('ai', '❌ ' + data.error);
+    } else {
+      appendMsg('ai', data.answer, data.context, data.elapsed, data.memory_person);
+    }
+  } catch(e) {
+    typingEl.remove();
+    appendMsg('ai', '❌ Network error — is the server running?');
+  }
+
+  isSending = false;
+  document.getElementById('send-btn').disabled = false;
+  inp.focus();
+}
+
+function appendMsg(role, text, context, elapsed, memPerson) {
+  const wrap = document.getElementById('chat-messages');
+  const div  = document.createElement('div');
+  div.className = 'msg ' + role;
+
+  const avatar = document.createElement('div');
+  avatar.className = 'msg-avatar';
+  avatar.textContent = role === 'user' ? '👤' : '🤖';
+
+  const body = document.createElement('div');
+  const bubble = document.createElement('div');
+  bubble.className = 'msg-bubble';
+  bubble.innerHTML = formatText(text);
+  body.appendChild(bubble);
+
+  if (role === 'ai') {
+    if (elapsed) {
+      const meta = document.createElement('div');
+      meta.className = 'msg-meta';
+      meta.textContent = `⏱ ${elapsed}s`;
+      body.appendChild(meta);
+    }
+    if (memPerson) {
+      const badge = document.createElement('div');
+      badge.className = 'memory-badge';
+      badge.innerHTML = `💭 Remembering: <strong>${memPerson}</strong>`;
+      body.appendChild(badge);
+    }
+    if (context && context.length) {
+      const tog = document.createElement('div');
+      tog.className = 'ctx-toggle';
+      tog.textContent = `🔍 Show ${context.length} retrieved sources`;
+      const panel = document.createElement('div');
+      panel.className = 'ctx-panel';
+      context.forEach((c,i) => {
+        const p = document.createElement('p');
+        p.style.marginBottom = '6px';
+        p.innerHTML = `<b>${i+1}.</b> ${escapeHtml(c.substring(0,200))}${c.length>200?'…':''}`;
+        panel.appendChild(p);
+      });
+      tog.onclick = () => { panel.classList.toggle('open'); tog.textContent = panel.classList.contains('open') ? `▲ Hide sources` : `🔍 Show ${context.length} retrieved sources`; };
+      body.appendChild(tog);
+      body.appendChild(panel);
+    }
+  }
+
+  div.appendChild(avatar); div.appendChild(body);
+  wrap.appendChild(div);
+  wrap.scrollTop = wrap.scrollHeight;
+  return div;
+}
+
+function appendTyping() {
+  const wrap = document.getElementById('chat-messages');
+  const div  = document.createElement('div');
+  div.className = 'msg ai';
+  div.innerHTML = `<div class="msg-avatar">🤖</div><div><div class="typing"><div class="typing-dot"></div><div class="typing-dot"></div><div class="typing-dot"></div></div></div>`;
+  wrap.appendChild(div);
+  wrap.scrollTop = wrap.scrollHeight;
+  return div;
+}
+
+function formatText(text) {
+  // Escape first then format
+  let t = escapeHtml(text);
+  // Bold **text**
+  t = t.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+  // Bullet points
+  t = t.replace(/^• (.+)$/gm, '<div style="display:flex;gap:6px;margin:2px 0;"><span>•</span><span>$1</span></div>');
+  // Line breaks
+  t = t.replace(/\n/g, '<br>');
+  return t;
+}
+
+function escapeHtml(t) {
+  return t.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+// ── Controls ───────────────────────────────────────────────────────────────
+async function clearMemory() {
+  await fetch('/api/clear_memory', {method:'POST'});
+  const wrap = document.getElementById('chat-messages');
+  const note = document.createElement('div');
+  note.style.cssText = 'text-align:center;font-size:.78rem;color:var(--text-muted);padding:6px;';
+  note.textContent = '— Memory cleared —';
+  wrap.appendChild(note);
+  wrap.scrollTop = wrap.scrollHeight;
+}
+
+function clearChat() {
+  const wrap = document.getElementById('chat-messages');
+  wrap.innerHTML = '';
+  clearMemory();
+}
+
+async function saveSetting(key, val) {
+  await fetch('/api/settings', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({[key]:val})});
+}
+
+// ── Analytics ──────────────────────────────────────────────────────────────
+async function loadAnalytics() {
+  const mc  = document.getElementById('analytics-metrics');
+  const cc  = document.getElementById('analytics-charts');
+  mc.innerHTML = '<div style="color:var(--text-muted);font-size:.85rem;">Loading…</div>';
+  cc.innerHTML = '';
+
+  try {
+    const res  = await fetch('/api/analytics');
+    const data = await res.json();
+    if (data.error) { mc.innerHTML = `<div style="color:var(--error);">${data.error}</div>`; return; }
+
+    // Metric cards
+    mc.innerHTML = `
+      <div class="metric-card"><div class="metric-label">👥 Total Users</div><div class="metric-val">${data.total_users}</div></div>
+      <div class="metric-card"><div class="metric-label">📅 Attendance Records</div><div class="metric-val">${data.total_attendances}</div></div>
+      <div class="metric-card"><div class="metric-label">🏖️ Leave Requests</div><div class="metric-val">${data.total_leaves}</div></div>
+    `;
+
+    // Attendance status bars
+    if (data.status_counts && Object.keys(data.status_counts).length) {
+      const maxV = Math.max(...Object.values(data.status_counts));
+      let bars = Object.entries(data.status_counts).sort((a,b)=>b[1]-a[1]).map(([k,v]) =>
+        `<div class="bar-row"><div class="bar-label">${k}</div><div class="bar-wrap"><div class="bar-fill" style="width:${Math.max(4,v/maxV*100)}%"><span class="bar-val">${v}</span></div></div></div>`
+      ).join('');
+      cc.innerHTML += `<div class="chart-container"><div class="chart-title">📅 Attendance by Status</div><div class="bar-chart">${bars}</div></div>`;
+    }
+
+    // Top hours bars
+    if (data.top_hours && data.top_hours.length) {
+      const maxH = Math.max(...data.top_hours.map(d=>d.hours));
+      let bars = data.top_hours.map(d =>
+        `<div class="bar-row"><div class="bar-label">${d.name}</div><div class="bar-wrap"><div class="bar-fill" style="width:${Math.max(4,d.hours/maxH*100)}%;background:linear-gradient(90deg,#16a34a,#4ade80);"><span class="bar-val">${d.hours}h</span></div></div></div>`
+      ).join('');
+      cc.innerHTML += `<div class="chart-container"><div class="chart-title">⏱️ Top 5 Employees by Total Hours</div><div class="bar-chart">${bars}</div></div>`;
+    }
+
+    // Leave type breakdown
+    if (data.leave_type && Object.keys(data.leave_type).length) {
+      const colors = ['#3b82f6','#10b981','#f59e0b','#ef4444','#8b5cf6','#06b6d4'];
+      const entries = Object.entries(data.leave_type).sort((a,b)=>b[1]-a[1]);
+      const total   = entries.reduce((s,[,v])=>s+v,0);
+      let pills = entries.map(([k,v],i) =>
+        `<div class="pie-item"><div class="pie-dot" style="background:${colors[i%colors.length]};"></div><div class="pie-text">${k}: <b>${v}</b> (${Math.round(v/total*100)}%)</div></div>`
+      ).join('');
+      cc.innerHTML += `<div class="chart-container"><div class="chart-title">🏖️ Leave Requests by Type</div><div class="pie-grid">${pills}</div></div>`;
+    }
+
+    // Leave status breakdown
+    if (data.leave_status && Object.keys(data.leave_status).length) {
+      const maxV2 = Math.max(...Object.values(data.leave_status));
+      const statusColors = {'approved':'#16a34a','rejected':'#dc2626','pending':'#d97706'};
+      let bars2 = Object.entries(data.leave_status).sort((a,b)=>b[1]-a[1]).map(([k,v]) =>
+        `<div class="bar-row"><div class="bar-label">${k}</div><div class="bar-wrap"><div class="bar-fill" style="width:${Math.max(4,v/maxV2*100)}%;background:${statusColors[k]||'var(--primary)'};"><span class="bar-val">${v}</span></div></div></div>`
+      ).join('');
+      cc.innerHTML += `<div class="chart-container"><div class="chart-title">📋 Leave Requests by Status</div><div class="bar-chart">${bars2}</div></div>`;
+    }
+
+  } catch(e) {
+    mc.innerHTML = `<div style="color:var(--error);">Error: ${e.message}</div>`;
+  }
+}
+
+// Init
+document.getElementById('chat-input').focus();
+</script>
+</body>
+</html>

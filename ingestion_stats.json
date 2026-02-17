@@ -1,10 +1,10 @@
 {
-  "ingestion_timestamp": "2026-02-17T11:59:50.789949",
-  "duration_seconds": 32.08,
-  "total_documents": 2768,
+  "ingestion_timestamp": "2026-02-17T14:50:14.034031",
+  "duration_seconds": 8.85,
+  "total_documents": 2775,
   "users": 98,
-  "attendances": 2334,
+  "attendances": 2341,
   "leaves": 336,
-  "embedding_dimension": 384,
-  "model": "sentence-transformers/all-MiniLM-L6-v2"
+  "embedding_dimension": 3941,
+  "model": "TF-IDF (sklearn)"
 }

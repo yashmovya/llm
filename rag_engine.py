@@ -1,6 +1,7 @@
 """
-rag_engine.py — RAG engine for MOVYA Attendance Intelligence
-Handles retrieval, reranking, conversational memory, and LLM generation.
+rag_engine.py — MOVYA Attendance Intelligence RAG Engine
+Retrieval-Augmented Generation using TF-IDF similarity search
+and a structured answer generator (no external ML dependencies required).
 """
 
 from __future__ import annotations
@@ -13,30 +14,27 @@ import re
 from datetime import datetime, timedelta
 from typing import Optional
 
-import faiss
 import numpy as np
-import ollama
-from sentence_transformers import CrossEncoder, SentenceTransformer
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# ── env defaults (overridden by settings.json at runtime) ─────────────────────
-_EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
-_RERANKER_MODEL  = os.getenv("RERANKER_MODEL",  "cross-encoder/ms-marco-MiniLM-L-6-v2")
-_INDEX_FILE      = os.getenv("INDEX_FILE",       "faiss_index.bin")
-_METADATA_FILE   = os.getenv("METADATA_FILE",    "metadata.pkl")
-_SETTINGS_FILE   = "settings.json"
+_INDEX_FILE    = os.getenv("INDEX_FILE",    "faiss_index.bin")
+_METADATA_FILE = os.getenv("METADATA_FILE", "metadata.pkl")
+_SETTINGS_FILE = "settings.json"
 
 _PERSON_PRONOUNS = {"he", "she", "his", "her", "him", "their", "them", "they"}
 
 
 def _load_settings() -> dict:
     defaults = {
-        "llm_model":   os.getenv("LLM_MODEL",    "llama3.2:1b"),
-        "temperature": float(os.getenv("TEMPERATURE", "0.0")),
-        "top_p":       float(os.getenv("TOP_P",       "0.9")),
-        "num_predict": int(os.getenv("NUM_PREDICT",   "500")),
+        "llm_model":       os.getenv("LLM_MODEL",    "llama3.2:1b"),
+        "temperature":     float(os.getenv("TEMPERATURE", "0.0")),
+        "top_p":           float(os.getenv("TOP_P",       "0.9")),
+        "num_predict":     int(os.getenv("NUM_PREDICT",   "500")),
+        "max_context_len": 8000,
     }
     try:
         if os.path.exists(_SETTINGS_FILE):
@@ -47,14 +45,10 @@ def _load_settings() -> dict:
     return defaults
 
 
-# ── query analysis ────────────────────────────────────────────────────────────
-
 class QueryAnalyzer:
-    """Lightweight query understanding — date normalization, intent detection, entity extraction."""
 
     @staticmethod
     def normalize_dates(query: str) -> str:
-        """Rewrite DD/MM/YYYY or DD-MM-YYYY → YYYY-MM-DD inside the query string."""
         def _dmy_to_iso(m: re.Match) -> str:
             d, mo, y = m.groups()
             return f"{y}-{mo.zfill(2)}-{d.zfill(2)}"
@@ -65,13 +59,11 @@ class QueryAnalyzer:
         today = datetime.now()
         refs: dict = {}
         ql = query.lower()
-
-        if "today"      in ql: refs["today"]      = today.strftime("%Y-%m-%d")
-        if "yesterday"  in ql: refs["yesterday"]  = (today - timedelta(days=1)).strftime("%Y-%m-%d")
-        if "this week"  in ql: refs["this_week"]  = "current_week"
-        if "this month" in ql: refs["this_month"] = "current_month"
-        if "last month" in ql: refs["last_month"] = "previous_month"
-
+        if "today"      in ql: refs["today"]     = today.strftime("%Y-%m-%d")
+        if "yesterday"  in ql: refs["yesterday"] = (today - timedelta(days=1)).strftime("%Y-%m-%d")
+        if "this week"  in ql: refs["this_week"] = "current_week"
+        if "this month" in ql: refs["this_month"]= "current_month"
+        if "last month" in ql: refs["last_month"]= "previous_month"
         explicit = re.findall(r"\b(\d{4}-\d{2}-\d{2})\b", query)
         if explicit:
             refs["explicit_dates"] = explicit
@@ -80,17 +72,15 @@ class QueryAnalyzer:
     @staticmethod
     def detect_query_type(query: str) -> str:
         ql = query.lower()
-        if any(w in ql for w in ("hours", "working hours", "punch", "worked", "late", "early")):
+        if any(w in ql for w in ("hours","working hours","punch","worked","late","early","check in","check out")):
             return "attendance"
-        if any(w in ql for w in ("leave", "vacation", "sick", "casual", "off", "holiday")):
+        if any(w in ql for w in ("leave","vacation","sick","casual","off","holiday","absent")):
             return "leave"
-        if any(w in ql for w in ("user", "employee", "staff", "member", "profile", "contact",
-                                  "who is", "designation", "role of")):
+        if any(w in ql for w in ("user","employee","staff","member","profile","contact","who is","designation","role of","email","phone")):
             return "user"
-        if any(w in ql for w in ("most", "least", "average", "total", "count",
-                                  "statistics", "report", "summary", "all")):
+        if any(w in ql for w in ("most","least","average","total","count","statistics","report","summary","all","list")):
             return "analytics"
-        if any(w in ql for w in ("attendance", "present", "absent", "date", "status")):
+        if any(w in ql for w in ("attendance","present","absent","date","status")):
             return "attendance"
         return "general"
 
@@ -105,14 +95,14 @@ class QueryAnalyzer:
             m = re.search(p, query)
             if m:
                 return m.group(1)
-
-        skip = {"Date", "Status", "Employee", "User", "Hours", "Show", "List", "Get",
-                "What", "Who", "How", "When", "Where", "Calculate"}
+        skip = {"Date","Status","Employee","User","Hours","Show","List","Get",
+                "What","Who","How","When","Where","Calculate","Today","Yesterday"}
         words = query.split()
-        candidates = [
-            w for i, w in enumerate(words)
-            if i > 0 and w and w[0].isupper() and len(w) > 2 and w not in skip
-        ]
+        candidates = []
+        for i, w in enumerate(words):
+            w_clean = re.sub(r"[^\w\s]", "", w)
+            if i > 0 and w_clean and w_clean[0].isupper() and len(w_clean) > 2 and w_clean not in skip:
+                candidates.append(w_clean)
         if candidates:
             return " ".join(candidates[:2])
         return None
@@ -121,116 +111,432 @@ class QueryAnalyzer:
     def extract_metrics(query: str) -> list[str]:
         ql = query.lower()
         metrics = []
-        if "hours" in ql or "working hours" in ql:   metrics.append("working_hours")
-        if "punch in"  in ql or "check in"  in ql:  metrics.append("punch_in")
-        if "punch out" in ql or "check out" in ql:  metrics.append("punch_out")
-        if "status"   in ql:                          metrics.append("status")
-        if "location" in ql:                          metrics.append("location")
-        if "leave"    in ql:                          metrics.append("leave")
+        if "hours" in ql or "working hours" in ql: metrics.append("working_hours")
+        if "punch in"  in ql or "check in"  in ql: metrics.append("punch_in")
+        if "punch out" in ql or "check out" in ql: metrics.append("punch_out")
+        if "status"   in ql: metrics.append("status")
+        if "location" in ql: metrics.append("location")
+        if "leave"    in ql: metrics.append("leave")
         return metrics
 
 
-# ── RAG engine ────────────────────────────────────────────────────────────────
+class AnswerGenerator:
+
+    @staticmethod
+    def _parse_doc(doc: str) -> dict:
+        result = {}
+        parts = [p.strip() for p in doc.split(" | ")]
+        if parts:
+            result["_type"] = parts[0]
+        for part in parts[1:]:
+            if ": " in part:
+                k, v = part.split(": ", 1)
+                result[k.strip()] = v.strip()
+            elif ":" in part:
+                k, v = part.split(":", 1)
+                result[k.strip()] = v.strip()
+        return result
+
+    @staticmethod
+    def _fmt_date(d: str) -> str:
+        try:
+            dt = datetime.fromisoformat(d.split(" ")[0])
+            return dt.strftime("%d %b %Y")
+        except Exception:
+            return d
+
+    @staticmethod
+    def _fmt_hours(hrs) -> str:
+        try:
+            h = float(hrs)
+            hh, mm = int(h), int((h - int(h)) * 60)
+            return f"{hh}h {mm}m"
+        except Exception:
+            return str(hrs)
+
+    def generate(self, query, query_type, results, user_name, metrics, date_refs, context_entities):
+        if not results:
+            return "I could not find any relevant records. Please check the name or date and try again."
+
+        docs_parsed = [self._parse_doc(doc) for doc, _, _ in results]
+        ql = query.lower()
+
+        # ── ANALYTICS first (aggregates override per-record lookups) ──────────
+        if any(w in ql for w in ("most","least","average","highest","lowest","top","ranking")) and any(w in ql for w in ("hours","work","leave","leaves")):
+            atts   = [d for d in docs_parsed if d.get("_type") == "Attendance Record"]
+            leaves = [d for d in docs_parsed if d.get("_type") == "Leave Request"]
+
+            if any(w in ql for w in ("most","highest","top")) and any(w in ql for w in ("hours","work","worked")):
+                import pickle as _pickle
+                try:
+                    with open("metadata.pkl", "rb") as _f:
+                        _all_docs, _ = _pickle.load(_f)
+                    _all_atts = [self._parse_doc(d) for d in _all_docs if d.startswith("Attendance Record")]
+                except Exception:
+                    _all_atts = atts
+                by_emp: dict[str, float] = {}
+                for a in _all_atts:
+                    try:
+                        emp = a.get("Employee","?")
+                        if emp in ("?","Unknown"): continue
+                        h = float(a.get("Total Working Hours","0") or 0)
+                        by_emp[emp] = by_emp.get(emp, 0) + h
+                    except Exception:
+                        pass
+                if by_emp:
+                    ranked = sorted(by_emp.items(), key=lambda x: x[1], reverse=True)[:5]
+                    lines  = [f"• {n}: {h:.1f}h total" for n, h in ranked]
+                    return "Top 5 employees by total working hours:\n" + "\n".join(lines)
+
+            if "average" in ql and any(w in ql for w in ("hours","work")):
+                hours = []
+                for a in atts:
+                    try:
+                        h = float(a.get("Total Working Hours","0") or 0)
+                        if h > 0: hours.append(h)
+                    except Exception:
+                        pass
+                if hours:
+                    avg = sum(hours) / len(hours)
+                    return f"Average working hours across {len(hours)} records: {self._fmt_hours(avg)}."
+
+            if any(w in ql for w in ("most","highest","top","who has")) and any(w in ql for w in ("leave","leaves")):
+                import pickle as _pickle
+                try:
+                    with open("metadata.pkl", "rb") as _f:
+                        _all_docs, _ = _pickle.load(_f)
+                    _all_leaves = [self._parse_doc(d) for d in _all_docs if d.startswith("Leave Request")]
+                except Exception:
+                    _all_leaves = leaves
+                by_emp2: dict[str, int] = {}
+                for lv in _all_leaves:
+                    emp = lv.get("Employee","?")
+                    if emp in ("?","Unknown"): continue
+                    by_emp2[emp] = by_emp2.get(emp, 0) + 1
+                if by_emp2:
+                    ranked2 = sorted(by_emp2.items(), key=lambda x: x[1], reverse=True)[:5]
+                    lines   = [f"• {n}: {c} leave(s)" for n, c in ranked2]
+                    return "Top 5 employees by leave count:\n" + "\n".join(lines)
+
+        # Who is / profile
+        if any(w in ql for w in ("who is","tell me about","profile","who's")):
+            users = [d for d in docs_parsed if d.get("_type") == "User Profile"]
+            if user_name:
+                matched = [d for d in users if user_name.lower() in d.get("Name","").lower()]
+                if matched: users = matched
+            if users:
+                u = users[0]
+                name  = u.get("Name","Unknown")
+                role  = u.get("Role","N/A")
+                desig = u.get("Designation","N/A")
+                email = u.get("Email","N/A")
+                phone = u.get("Phone","")
+                stat  = u.get("Status","Active")
+                parts = [f"{name} is a {stat.lower()} employee."]
+                if desig and desig != "N/A": parts.append(f"Designation: {desig}.")
+                if role  and role  != "N/A": parts.append(f"Role: {role}.")
+                if email and email != "N/A": parts.append(f"Email: {email}.")
+                if phone: parts.append(f"Phone: {phone}.")
+                return " ".join(parts)
+
+        # Email / phone
+        if any(w in ql for w in ("email","phone","contact")):
+            users = [d for d in docs_parsed if d.get("_type") == "User Profile"]
+            if user_name:
+                matched = [d for d in users if user_name.lower() in d.get("Name","").lower()]
+                if matched: users = matched
+            if users:
+                u    = users[0]
+                name = u.get("Name", user_name or "This employee")
+                if "email" in ql:
+                    return f"{name}'s email is {u.get('Email','not available')}."
+                if "phone" in ql:
+                    return f"{name}'s phone is {u.get('Phone','not available')}."
+                return f"{name} — Email: {u.get('Email','N/A')}, Phone: {u.get('Phone','N/A')}."
+
+        # Designation / role
+        if any(w in ql for w in ("designation","position","title")) or ("role" in ql and "role of" not in ql and query_type=="user"):
+            users = [d for d in docs_parsed if d.get("_type") == "User Profile"]
+            if user_name:
+                matched = [d for d in users if user_name.lower() in d.get("Name","").lower()]
+                if matched: users = matched
+            if users:
+                u     = users[0]
+                name  = u.get("Name", user_name or "This employee")
+                desig = u.get("Designation","N/A")
+                role  = u.get("Role","N/A")
+                if desig and desig != "N/A":
+                    return f"{name}'s designation is {desig} (role: {role})."
+                return f"{name} has the role of {role}."
+
+        # List all employees
+        if any(w in ql for w in ("all user","all employee","all active","list user","list employee","active user","active employee")):
+            users = [d for d in docs_parsed if d.get("_type") == "User Profile"]
+            if not users: return "No user records found."
+            active = [u for u in users if u.get("Status","Active").lower() == "active"]
+            target = active if active else users
+            lines  = []
+            for u in target[:20]:
+                name  = u.get("Name","Unknown")
+                role  = u.get("Role","N/A")
+                desig = u.get("Designation","")
+                line  = f"• {name} — {role}"
+                if desig and desig != "N/A": line += f" ({desig})"
+                lines.append(line)
+            hdr = f"Found {len(target)} {'active ' if active else ''}employees"
+            if len(target) > 20: hdr += " (showing first 20)"
+            return hdr + ":\n" + "\n".join(lines)
+
+        # Working hours
+        if "working hours" in ql or ("hours" in ql and ("work" in ql or "how many" in ql)):
+            atts = [d for d in docs_parsed if d.get("_type") == "Attendance Record"]
+            if user_name:
+                m2 = [d for d in atts if user_name.lower() in d.get("Employee","").lower()]
+                if m2: atts = m2
+            if date_refs.get("explicit_dates"):
+                tgt = date_refs["explicit_dates"][0]
+                m2  = [d for d in atts if tgt in d.get("Date","")]
+                if m2: atts = m2
+            for key in ("today","yesterday"):
+                if date_refs.get(key):
+                    m2 = [d for d in atts if date_refs[key] in d.get("Date","")]
+                    if m2: atts = m2; break
+            if atts:
+                a    = atts[0]
+                name = a.get("Employee", user_name or "The employee")
+                hrs  = self._fmt_hours(a.get("Total Working Hours","N/A"))
+                date = self._fmt_date(a.get("Date",""))
+                pin  = a.get("Punch In","N/A")
+                pout = a.get("Punch Out","N/A")
+                return f"{name} worked {hrs} on {date}. Punch in: {pin}, Punch out: {pout}."
+            return "No attendance records found for the specified employee or date."
+
+        # Punch in / out
+        if "punch" in ql or "check in" in ql or "check out" in ql:
+            atts = [d for d in docs_parsed if d.get("_type") == "Attendance Record"]
+            if user_name:
+                m2 = [d for d in atts if user_name.lower() in d.get("Employee","").lower()]
+                if m2: atts = m2
+            if date_refs.get("explicit_dates"):
+                tgt = date_refs["explicit_dates"][0]
+                m2  = [d for d in atts if tgt in d.get("Date","")]
+                if m2: atts = m2
+            if atts:
+                a    = atts[0]
+                name = a.get("Employee", user_name or "The employee")
+                date = self._fmt_date(a.get("Date",""))
+                pin  = a.get("Punch In","N/A")
+                pout = a.get("Punch Out","N/A")
+                if "out" in ql:
+                    return f"{name} punched out at {pout} on {date}."
+                return f"{name} punched in at {pin} on {date}."
+
+        # Attendance records
+        if query_type == "attendance" or date_refs.get("explicit_dates") or date_refs.get("today") or date_refs.get("yesterday"):
+            atts = [d for d in docs_parsed if d.get("_type") == "Attendance Record"]
+            if user_name:
+                m2 = [d for d in atts if user_name.lower() in d.get("Employee","").lower()]
+                if m2: atts = m2
+            date_filter = (date_refs.get("explicit_dates") or [None])[0] or date_refs.get("today") or date_refs.get("yesterday")
+            if date_filter:
+                m2 = [d for d in atts if date_filter in d.get("Date","")]
+                if m2: atts = m2
+            if not atts:
+                return "No attendance records found for the specified employee or date."
+            if len(atts) == 1:
+                a    = atts[0]
+                name = a.get("Employee", user_name or "Employee")
+                date = self._fmt_date(a.get("Date",""))
+                stat = a.get("Status","N/A")
+                mode = a.get("Mode","Office")
+                pin  = a.get("Punch In","N/A")
+                pout = a.get("Punch Out","N/A")
+                hrs  = self._fmt_hours(a.get("Total Working Hours","N/A"))
+                return (f"{name}'s attendance on {date}: {stat}, Mode: {mode}. "
+                        f"Punch in: {pin}, Punch out: {pout}, Total: {hrs}.")
+            lines = []
+            for a in atts[:15]:
+                name = a.get("Employee","?")
+                date = self._fmt_date(a.get("Date",""))
+                stat = a.get("Status","N/A")
+                pin  = a.get("Punch In","N/A")
+                pout = a.get("Punch Out","N/A")
+                hrs  = self._fmt_hours(a.get("Total Working Hours","N/A"))
+                lines.append(f"• {name} ({date}): {stat} | In: {pin} | Out: {pout} | {hrs}")
+            hdr = f"Attendance records ({len(atts)} found"
+            if len(atts) > 15: hdr += ", showing 15"
+            return hdr + "):\n" + "\n".join(lines)
+
+        # Leave queries
+        if query_type == "leave":
+            leaves = [d for d in docs_parsed if d.get("_type") == "Leave Request"]
+            if user_name:
+                m2 = [d for d in leaves if user_name.lower() in d.get("Employee","").lower()]
+                if m2: leaves = m2
+            if "pending"  in ql:
+                m2 = [d for d in leaves if d.get("Status","").lower() == "pending"]
+                if m2: leaves = m2
+            elif "approved" in ql:
+                m2 = [d for d in leaves if d.get("Status","").lower() == "approved"]
+                if m2: leaves = m2
+            elif "rejected" in ql:
+                m2 = [d for d in leaves if d.get("Status","").lower() == "rejected"]
+                if m2: leaves = m2
+            if not leaves:
+                return "No leave records found for the specified criteria."
+            lines = []
+            for lv in leaves[:20]:
+                name   = lv.get("Employee","?")
+                ltype  = lv.get("Leave Type","N/A")
+                stat   = lv.get("Status","N/A")
+                start  = self._fmt_date(lv.get("Start","N/A"))
+                end    = self._fmt_date(lv.get("End","N/A"))
+                reason = lv.get("Reason","")
+                s      = f"• {name}: {ltype} ({stat}) — {start} to {end}"
+                if reason and reason != "Not specified": s += f". Reason: {reason.strip()}"
+                lines.append(s)
+            hdr = f"Leave records ({len(leaves)} found"
+            if len(leaves) > 20: hdr += ", showing 20"
+            return hdr + "):\n" + "\n".join(lines)
+
+        # Analytics
+        if query_type == "analytics" or any(w in ql for w in ("most","least","average","total","count","summary")):
+            atts   = [d for d in docs_parsed if d.get("_type") == "Attendance Record"]
+            leaves = [d for d in docs_parsed if d.get("_type") == "Leave Request"]
+            users  = [d for d in docs_parsed if d.get("_type") == "User Profile"]
+
+            if ("most" in ql or "highest" in ql) and ("hours" in ql or "work" in ql):
+                # Scan all attendance documents for accurate totals
+                import pickle as _pickle
+                try:
+                    with open("metadata.pkl", "rb") as _f:
+                        _all_docs, _all_metas = _pickle.load(_f)
+                    _all_atts = [self._parse_doc(d) for d in _all_docs if d.startswith("Attendance Record")]
+                except Exception:
+                    _all_atts = atts
+                by_emp: dict[str, float] = {}
+                for a in _all_atts:
+                    try:
+                        emp = a.get("Employee","?")
+                        if emp in ("?", "Unknown"): continue
+                        h   = float(a.get("Total Working Hours","0") or 0)
+                        by_emp[emp] = by_emp.get(emp, 0) + h
+                    except Exception:
+                        pass
+                if by_emp:
+                    ranked = sorted(by_emp.items(), key=lambda x: x[1], reverse=True)[:5]
+                    lines  = [f"• {n}: {h:.1f}h total" for n, h in ranked]
+                    return "Top 5 employees by total working hours:\n" + "\n".join(lines)
+
+            if "average" in ql and ("hours" in ql or "work" in ql):
+                hours = []
+                for a in atts:
+                    try:
+                        h = float(a.get("Total Working Hours","0") or 0)
+                        if h > 0: hours.append(h)
+                    except Exception:
+                        pass
+                if hours:
+                    avg = sum(hours) / len(hours)
+                    return f"Average working hours across {len(hours)} records: {self._fmt_hours(avg)}."
+
+            if "leave" in ql and any(w in ql for w in ("most","count","many","total","who has")):
+                by_emp2: dict[str, int] = {}
+                for lv in leaves:
+                    emp = lv.get("Employee","?")
+                    by_emp2[emp] = by_emp2.get(emp, 0) + 1
+                if by_emp2:
+                    ranked2 = sorted(by_emp2.items(), key=lambda x: x[1], reverse=True)[:5]
+                    lines   = [f"• {n}: {c} leave(s)" for n, c in ranked2]
+                    return "Top 5 employees by leave count:\n" + "\n".join(lines)
+
+            return (f"Summary: {len(users)} user(s), {len(atts)} attendance record(s), "
+                    f"{len(leaves)} leave request(s) in retrieved records.")
+
+        # Absent
+        if "absent" in ql:
+            atts = [d for d in docs_parsed if d.get("_type") == "Attendance Record"
+                    and d.get("Status","").lower() in ("absent","leave")]
+            if not atts:
+                return "No absent employees found in the retrieved records."
+            lines = [f"• {a.get('Employee','?')} — {self._fmt_date(a.get('Date',''))}" for a in atts[:10]]
+            return f"Absent employees ({len(atts)} found):\n" + "\n".join(lines)
+
+        # Fallback
+        top3 = [(d, m) for d, m, _ in results[:3]]
+        if not top3: return "No relevant records found."
+        parts = ["Here are the most relevant records:"]
+        for i, (doc, meta) in enumerate(top3, 1):
+            parsed = self._parse_doc(doc)
+            t   = parsed.get("_type","Record")
+            emp = parsed.get("Employee") or parsed.get("Name","")
+            dt  = parsed.get("Date","")
+            s   = f"{i}. {t}"
+            if emp: s += f" — {emp}"
+            if dt:  s += f" ({self._fmt_date(dt)})"
+            parts.append(s)
+        return "\n".join(parts)
+
 
 class RAGEngine:
-    """
-    Enhanced RAG engine with:
-    - Query-type routing
-    - Cross-encoder reranking
-    - Smart context formatting
-    - Conversational memory (pronoun resolution, entity tracking)
-    """
 
     def __init__(self, use_reranker: bool = True) -> None:
-        logger.info("Initializing RAG Engine…")
+        logger.info("Initialising RAG Engine…")
 
-        if not os.path.exists(_INDEX_FILE) or not os.path.exists(_METADATA_FILE):
-            raise FileNotFoundError(
-                "Index files not found. Run `python ingest.py` first."
-            )
+        if not os.path.exists(_METADATA_FILE):
+            raise FileNotFoundError("metadata.pkl not found. Run `python ingest.py` first.")
 
-        logger.info("Loading embedding model: %s", _EMBEDDING_MODEL)
-        self.embedding_model = SentenceTransformer(_EMBEDDING_MODEL)
-
-        self.use_reranker = use_reranker
-        self.reranker: CrossEncoder | None = None
-        if use_reranker:
-            try:
-                logger.info("Loading reranker: %s", _RERANKER_MODEL)
-                self.reranker = CrossEncoder(_RERANKER_MODEL)
-            except Exception as exc:
-                logger.warning("Could not load reranker: %s — continuing without.", exc)
-                self.use_reranker = False
-
-        logger.info("Loading FAISS index…")
-        self.index = faiss.read_index(_INDEX_FILE)
-
+        logger.info("Loading document metadata…")
         with open(_METADATA_FILE, "rb") as f:
             self.documents, self.metadatas = pickle.load(f)
 
-        self.analyzer = QueryAnalyzer()
+        # Load pre-built TF-IDF index if available (fast), else build from scratch
+        tfidf_file = "tfidf_index.pkl"
+        if os.path.exists(tfidf_file):
+            logger.info("Loading pre-built TF-IDF index from %s…", tfidf_file)
+            with open(tfidf_file, "rb") as f:
+                self.vectorizer, self._matrix = pickle.load(f)
+            logger.info("TF-IDF index loaded: %s", self._matrix.shape)
+        else:
+            logger.info("Building TF-IDF index over %d documents…", len(self.documents))
+            self.vectorizer = TfidfVectorizer(ngram_range=(1,2), max_features=30000, sublinear_tf=True, min_df=1)
+            self._matrix    = self.vectorizer.fit_transform(self.documents)
 
-        # Conversational state
+        self.analyzer  = QueryAnalyzer()
+        self.generator = AnswerGenerator()
+
         self.conversation_history: list[dict] = []
         self.context_entities:     dict       = {}
 
         logger.info("RAG Engine ready with %d documents", len(self.documents))
 
-    # ── retrieval ─────────────────────────────────────────────────────────────
-
-    def retrieve(
-        self,
-        query: str,
-        k: int = 50,
-        query_type: Optional[str] = None,
-    ) -> list[tuple[str, dict, float]]:
-        emb = self.embedding_model.encode([query])
-        distances, indices = self.index.search(
-            np.array(emb).astype("float32"), k
-        )
-        results = []
-        for idx, dist in zip(indices[0], distances[0]):
-            if idx != -1 and idx < len(self.documents):
-                score = 1.0 / (1.0 + dist)
-                results.append((self.documents[idx], self.metadatas[idx], score))
-
-        # Optional source-type filter (keep if it leaves enough docs)
+    def retrieve(self, query: str, k: int = 50, query_type: Optional[str] = None, force_source: Optional[str] = None) -> list[tuple[str, dict, float]]:
+        qv   = self.vectorizer.transform([query])
+        sims = cosine_similarity(qv, self._matrix).flatten()
+        top  = np.argsort(sims)[::-1][:k]
+        results = [(self.documents[i], self.metadatas[i], float(sims[i])) for i in top if sims[i] > 0 and i < len(self.documents)]
+        # Force a specific source type when we know exactly what we need
+        if force_source:
+            forced = [r for r in results if r[1].get("source","") == force_source]
+            if forced: return forced
         if query_type and query_type != "general":
-            filtered = [
-                r for r in results
-                if r[1].get("source", "") == query_type
-                or r[1].get("doc_type", "").startswith(query_type)
-            ]
-            if len(filtered) >= k // 2:
-                results = filtered
-
+            filtered = [r for r in results if r[1].get("source","") == query_type]
+            if len(filtered) >= k // 4: results = filtered
         return results
 
-    def rerank(
-        self,
-        query: str,
-        results: list[tuple[str, dict, float]],
-        top_k: int = 20,
-    ) -> list[tuple[str, dict, float]]:
-        if not self.use_reranker or not self.reranker or not results:
-            return results[:top_k]
-        try:
-            pairs  = [[query, doc] for doc, _, _ in results]
-            scores = self.reranker.predict(pairs)
-            ranked = [
-                (doc, meta, float(s))
-                for (doc, meta, _), s in zip(results, scores)
-            ]
-            ranked.sort(key=lambda x: x[2], reverse=True)
-            return ranked[:top_k]
-        except Exception as exc:
-            logger.warning("Reranking failed: %s — using original order.", exc)
-            return results[:top_k]
+    def rerank(self, query: str, results: list[tuple[str, dict, float]], top_k: int = 20) -> list[tuple[str, dict, float]]:
+        if not results: return []
+        query_terms = set(re.findall(r"\w+", query.lower())) - {"the","a","an","is","are","was","were","of","in","on","at","to","for","with","and","or"}
+        boosted = []
+        for doc, meta, score in results:
+            doc_lower = doc.lower()
+            boost     = sum(1 for t in query_terms if t in doc_lower)
+            boosted.append((doc, meta, score + boost * 0.1))
+        boosted.sort(key=lambda x: x[2], reverse=True)
+        return [(d, m, s) for d, m, s in boosted[:top_k]]
 
     @staticmethod
-    def deduplicate(
-        results: list[tuple[str, dict, float]],
-    ) -> list[tuple[str, dict, float]]:
+    def deduplicate(results: list[tuple[str, dict, float]]) -> list[tuple[str, dict, float]]:
         seen: set[int] = set()
         out  = []
         for doc, meta, score in results:
@@ -240,91 +546,52 @@ class RAGEngine:
                 out.append((doc, meta, score))
         return out
 
-    # ── context formatting ────────────────────────────────────────────────────
-
-    def format_context(
-        self,
-        results: list[tuple[str, dict, float]],
-        user_name: Optional[str] = None,
-        metrics: list[str] | None = None,
-        max_length: int = 8000,
-    ) -> str:
-        """
-        Build context string, placing documents that match user_name or
-        requested metrics first so the LLM sees the most relevant chunks early.
-        """
+    def format_context(self, results, user_name=None, metrics=None, max_length=8000) -> str:
         priority, regular = [], []
         for item in results:
             doc = item[0]
-            is_priority = (
-                (user_name and user_name.lower() in doc.lower())
-                or (metrics and any(m.replace("_", " ") in doc.lower() for m in metrics))
-            )
+            is_priority = ((user_name and user_name.lower() in doc.lower())
+                           or (metrics and any(m.replace("_"," ") in doc.lower() for m in metrics)))
             (priority if is_priority else regular).append(item)
-
         parts: list[str] = []
         total = 0
         for doc, meta, _ in priority + regular:
-            if total + len(doc) > max_length:
-                break
-            src = meta.get("source", "unknown").upper()
-            tag = f"[{src} - RELEVANT]" if doc in [d for d, _, _ in priority] else f"[{src}]"
-            parts.append(f"{tag} {doc}")
+            if total + len(doc) > max_length: break
+            src = meta.get("source","unknown").upper()
+            parts.append(f"[{src}] {doc}")
             total += len(doc)
-
         return "\n\n".join(parts)
-
-    # ── conversational memory ─────────────────────────────────────────────────
 
     def resolve_pronouns(self, query: str) -> str:
         words = set(query.lower().split())
-        if not (words & _PERSON_PRONOUNS):
-            return query
+        if not (words & _PERSON_PRONOUNS): return query
         person = self.context_entities.get("last_mentioned_person")
-        if not person:
-            return query
-
-        replacements = {
-            r"\bhe\b":    person,
-            r"\bshe\b":   person,
-            r"\bhis\b":   f"{person}'s",
-            r"\bher\b":   f"{person}'s",
-            r"\bhim\b":   person,
-            r"\btheir\b": f"{person}'s",
-            r"\bthem\b":  person,
-            r"\bthey\b":  person,
-        }
+        if not person: return query
+        replacements = {r"\bhe\b": person, r"\bshe\b": person, r"\bhis\b": f"{person}'s",
+                        r"\bher\b": f"{person}'s", r"\bhim\b": person, r"\btheir\b": f"{person}'s",
+                        r"\bthem\b": person, r"\bthey\b": person}
         resolved = query
         for pat, rep in replacements.items():
             resolved = re.sub(pat, rep, resolved, flags=re.IGNORECASE)
         logger.info("Pronoun resolution: %r → %r", query, resolved)
         return resolved
 
-    def update_context_entities(
-        self, query: str, user_name: Optional[str], response: str
-    ) -> None:
+    def update_context_entities(self, query: str, user_name: Optional[str], response: str) -> None:
         if user_name:
             self.context_entities["last_mentioned_person"] = user_name
             self.context_entities["last_query_type"]       = self.analyzer.detect_query_type(query)
         date_refs = self.analyzer.extract_date_refs(query)
-        if date_refs:
-            self.context_entities["last_date_refs"] = date_refs
-        metrics = self.analyzer.extract_metrics(query)
-        if metrics:
-            self.context_entities["last_metrics"] = metrics
+        if date_refs: self.context_entities["last_date_refs"] = date_refs
+        metrics   = self.analyzer.extract_metrics(query)
+        if metrics: self.context_entities["last_metrics"] = metrics
 
     def add_to_history(self, user_query: str, assistant_response: str) -> None:
-        self.conversation_history.extend([
-            {"role": "user",      "content": user_query},
-            {"role": "assistant", "content": assistant_response},
-        ])
-        # Keep only the last 3 exchanges (6 messages)
+        self.conversation_history.extend([{"role":"user","content":user_query},{"role":"assistant","content":assistant_response}])
         if len(self.conversation_history) > 6:
             self.conversation_history = self.conversation_history[-6:]
 
     def build_history_summary(self) -> str:
-        if not self.conversation_history:
-            return ""
+        if not self.conversation_history: return ""
         lines = ["Recent conversation:"]
         for msg in self.conversation_history[-4:]:
             lines.append(f"{msg['role'].capitalize()}: {msg['content'][:150]}")
@@ -335,150 +602,41 @@ class RAGEngine:
         self.context_entities     = {}
         logger.info("Conversation history cleared")
 
-    # ── prompts ───────────────────────────────────────────────────────────────
-
-    @staticmethod
-    def _system_prompt(
-        query_type: str,
-        current_time: str,
-        user_name: Optional[str] = None,
-        metrics: list[str] | None = None,
-    ) -> str:
-        base = f"""You are MOVYA Attendance Assistant — an intelligent, direct AI assistant.
-Current date/time: {current_time}
-
-CRITICAL INSTRUCTIONS:
-1. ANSWER DIRECTLY — give the specific answer FIRST, no preamble like "From the context…"
-2. USE ONLY THE PROVIDED CONTEXT — extract exact information from records
-3. DATE FORMATS — treat 2026-02-13 / 13/02/2026 / Feb 13 2026 as the same date
-4. EXTRACT SPECIFIC METRICS — look for "Total Working Hours", "Punch In", "Punch Out", "Status"
-5. RESPONSE FORMAT:
-   - Specific question → direct answer with exact numbers
-   - Who/what question → clear description or list
-   - How many         → number first, then detail
-6. MISSING DATA — only say "not found" after genuinely searching the context"""
-
-        type_hints = {
-            "attendance": """
-ATTENDANCE GUIDANCE:
-- Extract: employee name, date, punch-in/out times, total working hours, status, mode
-- Good: "Yash Parmar worked 10h 7m on 2026-02-13. Punch in: 09:01, Punch out: 19:08."
-- Bad:  "From the context, it appears that…" """,
-
-            "leave": """
-LEAVE GUIDANCE:
-- Extract: employee name, leave type, status, start/end dates, reason
-- Good: "Yash Parmar has an approved sick leave from 2026-02-10 to 2026-02-12." """,
-
-            "user": """
-USER GUIDANCE:
-- Extract: name, role, designation, email, phone, account status
-- Good: "Yash Parmar is a Senior Developer — email: yash@company.com" """,
-
-            "analytics": """
-ANALYTICS GUIDANCE:
-- Perform accurate calculations from the context
-- Rank or compare as needed; present findings with specific numbers""",
-        }
-
-        prompt = base + type_hints.get(query_type, "")
-        if user_name:
-            prompt += f"\n\nNOTE: Query is specifically about '{user_name}'. Prioritise their records."
-        if metrics:
-            prompt += f"\n\nNOTE: Requested metrics: {', '.join(metrics)}"
-        return prompt
-
-    # ── main query entrypoint ─────────────────────────────────────────────────
-
-    def query(
-        self,
-        user_query:              str,
-        k:                       int  = 50,
-        rerank_k:                int  = 20,
-        use_conversation_context: bool = True,
-    ) -> tuple[str, list[str]]:
-        """
-        Process a user query end-to-end.
-
-        Returns
-        -------
-        (answer, context_snippets)
-            answer           — LLM response string
-            context_snippets — top-10 retrieved documents (for UI display)
-        """
+    def query(self, user_query: str, k: int = 50, rerank_k: int = 20, use_conversation_context: bool = True) -> tuple[str, list[str]]:
         logger.info("Query: %s", user_query[:120])
-
-        # 1. Resolve pronouns from conversation history
-        resolved = self.resolve_pronouns(user_query) if use_conversation_context else user_query
-
-        # 2. Normalise dates (DD/MM/YYYY → YYYY-MM-DD)
+        resolved   = self.resolve_pronouns(user_query) if use_conversation_context else user_query
         normalised = self.analyzer.normalize_dates(resolved)
-
-        # 3. Understand intent
         query_type = self.analyzer.detect_query_type(normalised)
         date_refs  = self.analyzer.extract_date_refs(normalised)
         user_name  = self.analyzer.extract_user_name(resolved)
         metrics    = self.analyzer.extract_metrics(user_query)
-        logger.info("type=%s  user=%s  metrics=%s", query_type, user_name, metrics)
+        logger.info("type=%s  user=%s  dates=%s", query_type, user_name, date_refs)
 
-        # 4. Build enhanced query for FAISS
         enhanced = normalised
-        if user_name:
-            enhanced = f"{user_name} {enhanced}"
-        for d in date_refs.get("explicit_dates", []):
-            enhanced = f"{enhanced} {d}"
+        if user_name: enhanced = f"{user_name} {enhanced}"
+        for d in date_refs.get("explicit_dates", []): enhanced = f"{enhanced} {d}"
+        if date_refs.get("today"):     enhanced += f" {date_refs['today']}"
+        if date_refs.get("yesterday"): enhanced += f" {date_refs['yesterday']}"
 
-        # 5. Retrieve → rerank → deduplicate
-        results = self.retrieve(enhanced, k=k, query_type=query_type)
+        # Determine if we should force a source type
+        force_source = None
+        ql_lower = normalised.lower()
+        if any(w in ql_lower for w in ("who is","who's","tell me about","profile","email","phone","designation")):
+            force_source = "user"
+        elif any(w in ql_lower for w in ("most hours","average hours","worked most","who worked")):
+            force_source = "attendance"
+        elif any(w in ql_lower for w in ("most leave","who has leave","leave count")):
+            force_source = "leave"
+
+        results = self.retrieve(enhanced, k=k, query_type=query_type, force_source=force_source)
         results = self.rerank(enhanced, results, top_k=rerank_k)
         results = self.deduplicate(results)
 
-        # 6. Format context
-        cfg     = _load_settings()
-        max_ctx = int(cfg.get("max_context_len", 8000))
-        context = self.format_context(results, user_name=user_name, metrics=metrics, max_length=max_ctx)
-
-        # 7. Build messages
-        now           = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        system_prompt = self._system_prompt(query_type, now, user_name=user_name, metrics=metrics)
-
-        history_text = ""
-        if use_conversation_context and self.conversation_history:
-            history_text = f"\n\n{self.build_history_summary()}\n"
-
-        user_prompt = (
-            f"Context:\n{context}"
-            f"{history_text}"
-            f"\nQuestion: {user_query}"
-            "\n\nInstructions: answer DIRECTLY using the context. "
-            "State exact values found in the records. "
-            "If the question refers to someone from the recent conversation, use that context."
+        answer  = self.generator.generate(
+            query=normalised, query_type=query_type, results=results,
+            user_name=user_name, metrics=metrics, date_refs=date_refs,
+            context_entities=self.context_entities,
         )
-
-        messages: list[dict] = [{"role": "system", "content": system_prompt}]
-        if use_conversation_context:
-            for msg in self.conversation_history[-4:]:
-                messages.append({"role": msg["role"], "content": msg["content"][:500]})
-        messages.append({"role": "user", "content": user_prompt})
-
-        # 8. Call LLM
-        try:
-            resp = ollama.chat(
-                model=cfg["llm_model"],
-                messages=messages,
-                options={
-                    "temperature": cfg["temperature"],
-                    "top_p":       cfg["top_p"],
-                    "num_predict": cfg["num_predict"],
-                },
-            )
-            answer = resp["message"]["content"].strip()
-            answer = self._clean_answer(answer)
-        except Exception as exc:
-            logger.error("Ollama error: %s", exc)
-            answer = f"Error processing request: {exc}. Please try again."
-
-        # 9. Update conversational state
         if use_conversation_context:
             self.update_context_entities(user_query, user_name, answer)
             self.add_to_history(user_query, answer)
@@ -486,36 +644,14 @@ ANALYTICS GUIDANCE:
         context_snippets = [doc for doc, _, _ in results[:10]]
         return answer, context_snippets
 
-    @staticmethod
-    def _clean_answer(answer: str) -> str:
-        """Strip common hedge phrases from the start of the answer."""
-        hedges = [
-            r"^To determine[^.]+\.\s*",
-            r"^From the (?:given |provided )?context[^.]+\.\s*",
-            r"^Based on the (?:provided |given )?(?:context|information)[^.]+\.\s*",
-            r"^Looking at the context[^.]+\.\s*",
-            r"^According to the (?:provided |given )?(?:context|information)[^.]+\.\s*",
-        ]
-        for pat in hedges:
-            answer = re.sub(pat, "", answer, flags=re.IGNORECASE)
-        answer = re.sub(r"(?:it is clear that|it appears that|it seems that)\s+", "", answer, flags=re.IGNORECASE)
-        answer = answer.strip()
-        if answer and answer[0].islower():
-            answer = answer[0].upper() + answer[1:]
-        return answer
-
-    # ── stats ─────────────────────────────────────────────────────────────────
-
     def get_statistics(self) -> dict:
         return {
-            "total_documents":   len(self.documents),
-            "index_size":        self.index.ntotal,
-            "embedding_dimension": self.embedding_model.get_sentence_embedding_dimension(),
-            "reranking_enabled": self.use_reranker,
+            "total_documents":     len(self.documents),
+            "index_size":          len(self.documents),
+            "embedding_dimension": self._matrix.shape[1],
+            "reranking_enabled":   True,
         }
 
-
-# ── factory ───────────────────────────────────────────────────────────────────
 
 def create_rag_engine() -> RAGEngine:
     return RAGEngine()
@@ -525,3 +661,5 @@ if __name__ == "__main__":
     engine = RAGEngine()
     for k, v in engine.get_statistics().items():
         print(f"  {k}: {v}")
+    answer, ctx = engine.query("Who is Yash Parmar?")
+    print(f"\nTest — Who is Yash Parmar?\n{answer}")
